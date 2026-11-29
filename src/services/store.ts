@@ -522,22 +522,32 @@ async function flushPath(path: string): Promise<void> {
 let flushing: Promise<void> | null = null;
 
 async function drainOutbox(): Promise<void> {
-  try {
-    while (true) {
-      const entries = Object.keys(readOutbox());
-      if (!entries.length) return;
-      for (const path of entries) {
-        await flushPath(path);
-      }
+  while (true) {
+    const entries = Object.keys(readOutbox());
+    if (!entries.length) return;
+    for (const path of entries) {
+      await flushPath(path);
     }
-  } finally {
-    flushing = null;
   }
 }
 
-/** Drains the outbox. Safe to call concurrently; a failure leaves work queued. */
+/**
+ * Drains the outbox. Safe to call concurrently; a failure leaves work queued.
+ *
+ * Clearing `flushing` via `.finally()` (rather than a `try/finally` inside
+ * `drainOutbox`) is load-bearing: an `async` function that returns before its
+ * first `await` runs its inner `finally` synchronously *before* returning its
+ * resolved Promise, which would assign a permanently fulfilled Promise to
+ * `flushing` and prevent every subsequent flush until reload.
+ */
 export function flush(): Promise<void> {
   if (!loadSettings()) return Promise.resolve();
-  flushing ??= drainOutbox();
+  if (!flushing) {
+    if (!pendingWrites()) return Promise.resolve();
+    const p = drainOutbox().finally(() => {
+      if (flushing === p) flushing = null;
+    });
+    flushing = p;
+  }
   return flushing;
 }

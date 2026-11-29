@@ -75,17 +75,21 @@ self.addEventListener("fetch", (e) => {
   }
 
   e.respondWith(
-    caches.match(e.request).then((hit) => {
-      if (hit) return hit;
-      return fetch(e.request).then((res) => {
-        // Only real responses get cached; a 404 or an opaque cross-origin reply
-        // would otherwise be served forever.
-        if (res.ok && res.type === "basic") {
-          const copy = res.clone();
-          caches.open(CACHE).then((c) => c.put(e.request, copy));
-        }
-        return res;
-      });
-    }),
+    caches.open(CACHE).then((cache) =>
+      cache.match(e.request).then((hit) => {
+        if (hit) return hit;
+        // Revalidate on a cold cache miss so a newly deployed SW cannot pull an
+        // older copy out of the browser's HTTP cache (GitHub Pages max-age=600)
+        // and pin it permanently into the new version's cache.
+        return fetch(e.request, { cache: "no-cache" }).then((res) => {
+          // Only real responses get cached; a 404 or an opaque cross-origin reply
+          // would otherwise be served forever.
+          if (res.ok && res.type === "basic") {
+            cache.put(e.request, res.clone());
+          }
+          return res;
+        });
+      }),
+    ),
   );
 });
