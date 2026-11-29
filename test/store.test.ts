@@ -202,6 +202,7 @@ describe("store sync races", () => {
       "2027-01",
       "2027-02",
       "2027-03",
+      "2027-04",
     );
   });
 
@@ -406,6 +407,39 @@ describe("store sync races", () => {
       },
     );
     assert.equal(pendingWrites(), 1);
+  });
+
+  it("still flushes later edits after a no-op flush() on an empty or orphaned outbox", async () => {
+    let puts = 0;
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      if (init?.method === "PUT") {
+        puts++;
+        return new Response(JSON.stringify({ content: { sha: `sha-${puts}` } }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    // Exact boot() / refresh() sequence: flush() with nothing queued must never
+    // leave the single-flight lock stuck on a resolved promise.
+    await flush();
+    assert.equal(puts, 0);
+
+    await updateDay("2027-04-01", (d) => d.items.push(item("a", "2027-04-01T08:00:00.000Z")));
+    await flush();
+    assert.equal(puts, 1);
+    assert.equal(pendingWrites(), 0);
+
+    // A second empty flush (e.g. tab refocus) plus a synchronous orphan drop
+    // must also leave the lock clear for subsequent edits.
+    await flush();
+    localStorage.setItem("gainz.outbox", JSON.stringify({ "data/2027/2027-09.json": ["2027-09-01"] }));
+    await flush();
+    assert.equal(pendingWrites(), 0);
+
+    await updateDay("2027-04-01", (d) => d.items.push(item("b", "2027-04-01T09:00:00.000Z")));
+    await flush();
+    assert.equal(puts, 2);
+    assert.equal(pendingWrites(), 0);
   });
 
   it("pushes in one optimistic PUT using the stored SHA across back-to-back edits", async () => {
