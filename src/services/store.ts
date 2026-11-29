@@ -420,6 +420,7 @@ async function flushPath(path: string): Promise<void> {
   // Up to 3 full GET + merge attempts, plus 1 free optimistic PUT upfront when
   // we already know the server blob SHA.
   let mergeAttempts = 0;
+  let lastConflict: unknown = null;
   while (mergeAttempts < 3) {
     const preDirty = readOutbox()[path];
     if (preDirty === undefined) return;
@@ -508,12 +509,13 @@ async function flushPath(path: string): Promise<void> {
     } catch (e) {
       const status = (e as { status?: number }).status;
       if (status !== 409 && status !== 422) throw e;
+      lastConflict = e;
       // Someone else wrote (or our stored SHA was stale). Clear the stored SHA
       // so the next iteration does a full GET + three-way merge.
       writeSha(path, null);
     }
   }
-  throw new Error(`Could not sync ${path} after 3 attempts`);
+  throw lastConflict ?? new Error(`Could not sync ${path} after 3 attempts`);
 }
 
 /** Single-flight lock so overlapping callers share one drain pass. */
