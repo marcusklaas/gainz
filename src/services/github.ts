@@ -36,9 +36,20 @@ export function isAuthError(err: unknown): boolean {
 }
 
 async function httpError(res: Response, label: string): Promise<HttpError> {
-  const rateLimited = res.status === 403 && res.headers.get("x-ratelimit-remaining") === "0";
+  const rateLimited =
+    res.status === 403 &&
+    (res.headers.get("x-ratelimit-remaining") === "0" || res.headers.has("retry-after"));
   const auth = res.status === 401 || (res.status === 403 && !rateLimited);
   return new HttpError(res.status, auth, `${label}: ${res.status} ${await res.text()}`);
+}
+
+/** Guarded so stalled mobile sockets fail cleanly and trigger backoff retry
+ *  instead of holding the single-flight flush lock indefinitely. */
+const REQUEST_TIMEOUT_MS = 15_000;
+function timeoutSignal(): AbortSignal | undefined {
+  return typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+    ? AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+    : undefined;
 }
 
 function toBase64(s: string): string {
@@ -70,15 +81,24 @@ function headers(s: Settings): HeadersInit {
  * month files never change, so on a normal start almost every one of these
  * comes back as a bodyless 304 — no JSON, no base64 to decode, and GitHub does
  * not charge it against the rate limit.
+ *
+ * When `etag` is null (conflict-fallback reads before a PUT, or the first read
+ * after a PUT cleared the etag), we bust GitHub's 60-second `s-maxage` / browser
+ * HTTP cache with `If-None-Match: ""` and a timestamp query param so we never
+ * receive a stale SHA that loops into 409 Conflict.
  */
 export async function getFile(
   s: Settings,
   path: string,
   etag: string | null = null,
 ): Promise<RemoteFile | Unchanged | Missing> {
-  const res = await fetch(`${url(s, path)}?ref=${encodeURIComponent(s.branch)}`, {
-    headers: etag ? { ...headers(s), "If-None-Match": etag } : headers(s),
+  const qs = etag
+    ? `ref=${encodeURIComponent(s.branch)}`
+    : `ref=${encodeURIComponent(s.branch)}&_=${Date.now()}`;
+  const res = await fetch(`${url(s, path)}?${qs}`, {
+    headers: { ...headers(s), "If-None-Match": etag ?? "" },
     cache: "no-store",
+    signal: timeoutSignal(),
   });
   if (res.status === 304) return { kind: "unchanged" };
   if (res.status === 404) return { kind: "missing" };
@@ -104,6 +124,7 @@ export async function putFile(
       branch: s.branch,
       ...(sha ? { sha } : {}),
     }),
+    signal: timeoutSignal(),
   });
   if (!res.ok) throw await httpError(res, `PUT ${path}`);
   const body = (await res.json()) as { content: { sha: string } };
@@ -115,6 +136,9 @@ export async function checkAccess(s: Settings): Promise<void> {
   const res = await fetch(`https://api.github.com/repos/${s.repo}`, {
     headers: headers(s),
     cache: "no-store",
+    signal: timeoutSignal(),
   });
-  if (!res.ok) throw new HttpError(res.status, res.status === 401 || res.status === 403, `Cannot reach ${s.repo}: ${res.status}`);
+  if (!res.ok) {
+    throw new HttpError(res.status, res.status === 401 || res.status === 403, `Cannot reach ${s.repo}: ${res.status}`);
+  }
 }

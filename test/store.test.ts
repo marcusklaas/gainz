@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 
 import { defaultConfig } from "../src/core/config.js";
 import { historyFor } from "../src/services/derived.js";
-import { getFile, isAuthError } from "../src/services/github.js";
+import { getFile, HttpError, isAuthError } from "../src/services/github.js";
 import { saveSettings } from "../src/services/settings.js";
 import {
   cachedDay,
@@ -193,7 +193,16 @@ describe("store sync races", () => {
       anthropicKey: "",
       openaiKey: "",
     });
-    invalidateMonths("2026-08", "2026-09", "2026-10", "2026-11", "2026-12", "2027-01", "2027-02");
+    invalidateMonths(
+      "2026-08",
+      "2026-09",
+      "2026-10",
+      "2026-11",
+      "2026-12",
+      "2027-01",
+      "2027-02",
+      "2027-03",
+    );
   });
 
   afterEach(() => {
@@ -339,6 +348,7 @@ describe("store sync races", () => {
       [401, {}, true],
       [403, { "x-ratelimit-remaining": "4999" }, true],
       [403, { "x-ratelimit-remaining": "0" }, false],
+      [403, { "retry-after": "60" }, false],
       [500, {}, false],
     ];
     for (const [status, headers, expected] of cases) {
@@ -351,6 +361,51 @@ describe("store sync races", () => {
         },
       );
     }
+  });
+
+  it("busts GitHub's GET cache on unconditional reads while keeping conditional ETags clean", async () => {
+    const s = { repo: "u/r", branch: "main", pat: "tok", anthropicKey: "", openaiKey: "" };
+    const seen: { url: URL; ifNoneMatch: string | null }[] = [];
+
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      seen.push({
+        url: new URL(String(url)),
+        ifNoneMatch: new Headers(init?.headers).get("If-None-Match"),
+      });
+      return new Response(null, { status: 304 });
+    }) as typeof fetch;
+
+    await getFile(s, "config.json", null);
+    await getFile(s, "config.json", '"e1"');
+
+    assert.equal(seen[0]!.ifNoneMatch, "");
+    assert.ok(seen[0]!.url.searchParams.has("_"), "unconditional GET should include cache-buster param");
+    assert.equal(seen[1]!.ifNoneMatch, '"e1"');
+    assert.equal(seen[1]!.url.searchParams.has("_"), false);
+  });
+
+  it("preserves the HTTP 409 error when conflict retries are exhausted", async () => {
+    const initial: MonthFile = { version: 1, days: { "2027-03-01": { items: [] } } };
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      if (init?.method === "PUT") return new Response("conflict", { status: 409 });
+      return new Response(JSON.stringify({ content: b64(JSON.stringify(initial)), sha: "sha-stale" }), {
+        status: 200,
+      });
+    }) as typeof fetch;
+
+    await readMonth("2027-03", "server");
+    await updateDay("2027-03-01", (d) => d.items.push(item("a", "2027-03-01T08:00:00.000Z")));
+
+    await assert.rejects(
+      () => flush(),
+      (err) => {
+        assert.ok(err instanceof HttpError);
+        assert.equal(err.status, 409);
+        assert.equal(err.auth, false);
+        return true;
+      },
+    );
+    assert.equal(pendingWrites(), 1);
   });
 
   it("pushes in one optimistic PUT using the stored SHA across back-to-back edits", async () => {

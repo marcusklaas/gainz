@@ -10,7 +10,7 @@ import { addDays, humanDay, monthOf, nowStamp, todayKey } from "./core/dates.js"
 import { $, DASH, msg, num, round, val, type Screen } from "./ui/dom.js";
 import { dayKcal, dayProtein, displayBand, WEEK_DAYS, type Estimate } from "./core/estimate.js";
 import { historyFor } from "./services/derived.js";
-import { checkAccess, isAuthError } from "./services/github.js";
+import { checkAccess, HttpError, isAuthError } from "./services/github.js";
 import { clearEdit, initLifts, renderLifts } from "./ui/lifts.js";
 import { estimateFood } from "./services/llm.js";
 import { updatePlan } from "./services/notify.js";
@@ -171,11 +171,24 @@ let syncAuthError = false;
 /** Count of active flush() awaits so overlapping sync() calls keep showing
  *  "Syncing…" until the last one settles. */
 let syncInFlight = 0;
+/** Short tag + message from the most recent non-auth sync failure, surfaced on
+ *  #sync so mobile users can see why a write stayed pending without DevTools. */
+let lastSyncReason: string | null = null;
+let lastSyncDetail = "";
 
 /** Exponential backoff steps (ms) for retrying failed writes while open. */
 const RETRY_MS = [2_000, 5_000, 15_000, 30_000, 60_000];
 let retryAttempt = 0;
 let retryTimer: number | null = null;
+
+function syncErrorTag(err: unknown): string {
+  if (err instanceof HttpError) return String(err.status);
+  if (err instanceof DOMException && err.name === "TimeoutError") return "timeout";
+  if (err instanceof DOMException && err.name === "AbortError") return "aborted";
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return "offline";
+  if (err instanceof TypeError) return "network";
+  return "error";
+}
 
 function clearRetry(): void {
   if (retryTimer !== null) {
@@ -218,8 +231,8 @@ function syncStatus(): void {
     el.textContent = "Syncing…";
     el.title = "Uploading changes to GitHub";
   } else if (n) {
-    el.textContent = `${n} pending`;
-    el.title = "Tap to retry sync";
+    el.textContent = lastSyncReason ? `${n} pending (${lastSyncReason})` : `${n} pending`;
+    el.title = lastSyncDetail ? `${lastSyncDetail} — tap to retry` : "Tap to retry sync";
   } else {
     el.textContent = "";
     el.title = "";
@@ -236,16 +249,27 @@ async function sync(): Promise<void> {
   try {
     await flush();
     if (hadPending) syncAuthError = false;
-    if (!pendingWrites()) retryAttempt = 0;
+    if (!pendingWrites()) {
+      retryAttempt = 0;
+      lastSyncReason = null;
+      lastSyncDetail = "";
+    }
   } catch (err) {
     syncAuthError = isAuthError(err);
-    if (!syncAuthError) console.warn("sync failed, will retry:", err);
+    if (syncAuthError) {
+      lastSyncReason = null;
+      lastSyncDetail = "";
+    } else {
+      lastSyncReason = syncErrorTag(err);
+      lastSyncDetail = err instanceof Error ? err.message : String(err);
+      console.warn("sync failed, will retry:", err);
+    }
     // Stays queued.
   } finally {
     if (hadPending) syncInFlight = Math.max(0, syncInFlight - 1);
   }
   syncStatus();
-  if (pendingWrites() > 0 && !syncAuthError) scheduleRetry();
+  if (syncInFlight === 0 && pendingWrites() > 0 && !syncAuthError) scheduleRetry();
 }
 
 $("sync").addEventListener("click", () => {
@@ -673,12 +697,28 @@ async function refresh(): Promise<void> {
   renderActive();
 }
 
-addEventListener("visibilitychange", () => {
+document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") {
     retryAttempt = 0;
     void refresh();
   } else {
     clearRetry();
+  }
+});
+
+// Fallback wakeups for mobile PWAs / bfcache restores where visibilitychange
+// may not fire or where the tab regains focus with a queued write.
+window.addEventListener("pageshow", (e) => {
+  if (e.persisted) {
+    retryAttempt = 0;
+    void refresh();
+  }
+});
+
+window.addEventListener("focus", () => {
+  if (pendingWrites() > 0 && syncInFlight === 0) {
+    retryAttempt = 0;
+    void retrySync();
   }
 });
 
