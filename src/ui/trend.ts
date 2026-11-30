@@ -1,25 +1,19 @@
 // The Trend screen: rolling 7-day summary, weight trend, strength index/e1RM
 // with exercise picker, and intake vs TDEE.
 //
-// Pulls its own inputs from the store on show (and on store changes while
-// visible), gated on (store.revision(), viewDay, todayKey()). Nothing outside
-// this module has to remember to push updates to Trend.
+// Pulls all derived inputs from `trendFor(viewDay, today)` on show (and on
+// store changes while visible), gated on (store.revision(), viewDay, today).
+// Nothing outside this module has to remember to push updates to Trend, and
+// async chart redraws pull fresh from derived state rather than holding stale
+// snapshots in module globals.
 import { addDays, todayKey } from "../core/dates.js";
 import { $, DASH, plural, round } from "./dom.js";
+import { WEEK_DAYS, weekSummary, type CaloriePoint, type Week } from "../core/estimate.js";
 import {
-  calorieSeries,
-  WEEK_DAYS,
-  weekSummary,
-  type CaloriePoint,
-  type Estimate,
-} from "../core/estimate.js";
-import {
-  e1rmPoints,
   exerciseKey,
   exerciseNames,
   fitTotal,
   selectExercises,
-  sessionsOf,
   singleKey,
   strengthOf,
   templateExercises,
@@ -28,18 +22,9 @@ import {
   type Fit,
   type Strength,
 } from "../core/lifts.js";
-import { historyFor } from "../services/derived.js";
-import { cachedConfig, cachedRange, revision } from "../services/store.js";
-import type { Day, DayKey } from "../core/types.js";
-
-/** Latest derived inputs for the three uPlot charts. */
-let latest: Estimate | null = null;
-let latestStrength: Strength | null = null;
-let latestSessions: DatedSession[] = [];
-let latestFiltered: DatedSession[] = [];
-let latestSingle: string | null = null;
-let latestDay: DayKey = todayKey();
-let latestCalories: CaloriePoint[] | null = null;
+import { trendFor, type TrendSnapshot } from "../services/derived.js";
+import { cachedRange, revision } from "../services/store.js";
+import type { DayKey } from "../core/types.js";
 
 /**
  * Null is everything: the default, and what All restores. An explicit set the
@@ -62,6 +47,26 @@ let chartsPainted = false;
  */
 let chartModule: Promise<typeof import("./chart.js")> | null = null;
 
+function currentTrend(): TrendSnapshot | null {
+  return trendFor(renderedDay || todayKey(), todayKey());
+}
+
+function buildStrength(snap: TrendSnapshot): {
+  filtered: DatedSession[];
+  single: string | null;
+  strength: Strength;
+} {
+  const filtered = selectExercises(snap.sessions, strengthKeys);
+  const single = singleKey(filtered);
+  const strength = strengthOf(
+    filtered,
+    snap.day,
+    snap.cfg.strength.windowDays,
+    snap.cfg.strength.rampHalfLife,
+  );
+  return { filtered, single, strength };
+}
+
 /**
  * Always draws the newest derived state rather than one captured at call time,
  * so two paints racing across the dynamic import settle on the same picture.
@@ -69,33 +74,37 @@ let chartModule: Promise<typeof import("./chart.js")> | null = null;
 async function paintChart(): Promise<void> {
   const { drawCalories, drawE1rm, drawStrength, drawTrend } = await (chartModule ??= import("./chart.js"));
   if ($("trend").hidden) return;
+  const snap = currentTrend();
   // Every view opens on the same stretch of time: the strength window. For
   // strength it is the window the panel fit is computed over; for calories it
   // shares that window by design; and the weight chart now opens on it too —
   // the TDEE fit no longer has a window of its own to open on, since the joint
   // filter runs over the whole loaded history.
-  const cfg = cachedConfig();
-  const e = cfg?.estimator;
-  const windowDays = cfg?.strength.windowDays ?? 42;
-  drawTrend($("chart"), latest?.samples ?? [], latest?.trendLine ?? [], {
+  const windowDays = snap?.cfg.strength.windowDays ?? 42;
+  const projectionDays = snap?.cfg.estimator.projectionDays ?? 0;
+  const est = snap?.est ?? null;
+
+  drawTrend($("chart"), est?.samples ?? [], est?.trendLine ?? [], {
     historyDays: windowDays,
-    projectionDays: e?.projectionDays ?? 0,
+    projectionDays,
   });
+
   // One movement in the basket shows its own e1RM in kg; anything else shows
   // the pooled index. The kg class widens the legend slot, which reads
   // "250.0 kg" where the index reads "248.3".
-  const single = latestSingle;
+  const s = snap ? buildStrength(snap) : null;
+  const single = s?.single ?? null;
   $("strength-chart").classList.toggle("kg", single !== null);
-  if (single !== null) {
+  if (single !== null && s) {
     drawE1rm(
       $("strength-chart"),
-      e1rmPoints(latestFiltered).filter((p) => p.key === single),
+      s.strength.points.filter((p) => p.key === single),
       windowDays,
     );
   } else {
-    drawStrength($("strength-chart"), latestStrength?.index ?? [], windowDays);
+    drawStrength($("strength-chart"), s?.strength.index ?? [], windowDays);
   }
-  drawCalories($("calorie-chart"), latestCalories ?? [], windowDays);
+  drawCalories($("calorie-chart"), snap?.calories ?? [], windowDays);
   chartsPainted = true;
 }
 
@@ -112,39 +121,32 @@ export function renderTrend(viewDay: DayKey): void {
     return;
   }
 
-  const snap = historyFor(viewDay);
-  latest = snap?.est ?? null;
-  latestDay = viewDay;
+  const snap = trendFor(viewDay, today);
+  const est = snap?.est ?? null;
 
-  if (!latest) {
+  if (!est) {
     $("trend-note").textContent = "No weigh-ins yet. Save one on Today to get started.";
   } else {
     $("trend-note").textContent =
-      latest.kgPerWeek === null
-        ? `${latest.samples.length} weigh-in so far — two are needed to draw a chart.`
-        : `${latest.trendKg.toFixed(1)} kg · ${latest.kgPerWeek >= 0 ? "↑" : "↓"}` +
-          `${Math.abs(latest.kgPerWeek).toFixed(2)} kg/wk`;
+      est.kgPerWeek === null
+        ? `${est.samples.length} weigh-in so far — two are needed to draw a chart.`
+        : `${est.trendKg.toFixed(1)} kg · ${est.kgPerWeek >= 0 ? "↑" : "↓"}` +
+          `${Math.abs(est.kgPerWeek).toFixed(2)} kg/wk`;
   }
 
   if (snap) {
-    latestSessions = sessionsOf(snap.past);
-    refreshStrength(false);
-    renderStrengthPicker(latestSessions);
-    // The same window as the strength verdict above it, over the same history.
-    latestCalories = calorieSeries(snap.cfg, snap.past, viewDay, snap.cfg.strength.windowDays);
-    renderCalories(latestCalories);
+    const { filtered, strength } = buildStrength(snap);
+    renderStrength(strength, filtered.length === 0 && snap.sessions.length > 0);
+    renderStrengthPicker(snap.sessions);
+    renderCalories(snap.calories);
+    renderWeek(snap.week, !!est);
   } else {
-    latestSessions = [];
-    latestFiltered = [];
-    latestSingle = null;
-    latestStrength = null;
-    latestCalories = null;
     renderStrength(null, false);
     renderStrengthPicker([]);
     renderCalories(null);
+    const weekDays = cachedRange(addDays(today, -(WEEK_DAYS - 1)), today);
+    renderWeek(weekSummary(weekDays, today, null), false);
   }
-
-  renderWeek(cachedRange(addDays(today, -(WEEK_DAYS - 1)), today), latest);
 
   renderedRev = rev;
   renderedDay = viewDay;
@@ -207,20 +209,18 @@ function renderStrength(s: Strength | null, nothingThere = false): void {
 // shape, because panelFit on one series is the same fit.
 
 /** Rebuilds the picture from the current selection, without touching the picker. */
-function refreshStrength(paint = true): void {
-  const cfg = cachedConfig();
-  if (!cfg) return;
-  latestFiltered = selectExercises(latestSessions, strengthKeys);
-  latestSingle = singleKey(latestFiltered);
-  latestStrength = strengthOf(latestFiltered, latestDay, cfg.strength.windowDays, cfg.strength.rampHalfLife);
-  renderStrength(latestStrength, latestFiltered.length === 0 && latestSessions.length > 0);
-  if (paint && !$("trend").hidden) void paintChart();
+function refreshStrength(): void {
+  const snap = currentTrend();
+  if (!snap) return;
+  const { filtered, strength } = buildStrength(snap);
+  renderStrength(strength, filtered.length === 0 && snap.sessions.length > 0);
+  if (!$("trend").hidden) void paintChart();
 }
 
 /** Every key in the loaded history — what the first untick subtracts from. */
 function allStrengthKeys(): Set<string> {
   const out = new Set<string>();
-  for (const { session } of latestSessions) {
+  for (const { session } of currentTrend()?.sessions ?? []) {
     for (const e of session.exercises) out.add(exerciseKey(e.name));
   }
   return out;
@@ -318,8 +318,7 @@ function renderCalories(points: CaloriePoint[] | null): void {
  * protein, whose target needs a weight to exist — so the block is never hidden,
  * and on a fresh install it still reports what has been logged and trained.
  */
-function renderWeek(days: Map<DayKey, Day>, est: Estimate | null): void {
-  const w = weekSummary(days, todayKey(), est?.proteinTarget ?? null);
+function renderWeek(w: Week, hasEst: boolean): void {
   const dl = $("week");
   dl.replaceChildren();
 
@@ -341,7 +340,7 @@ function renderWeek(days: Map<DayKey, Day>, est: Estimate | null): void {
     "Calories",
     w.intake ? `${round(w.intake.kcal)} avg (${round(w.intake.goal)} target)` : DASH,
   );
-  row("Protein", est ? `hit on ${w.proteinHit} of ${WEEK_DAYS}` : DASH);
+  row("Protein", hasEst ? `hit on ${w.proteinHit} of ${WEEK_DAYS}` : DASH);
   row("Weigh-ins", `${w.weighed} of ${WEEK_DAYS}`);
   row("Training", w.sessions ? `${plural(w.sessions, "session")} · ${plural(w.sets, "set")}` : "none");
 }

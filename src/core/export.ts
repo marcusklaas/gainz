@@ -14,17 +14,17 @@
 //
 // One string, because the transfer is a paste. Everything else — copy, share
 // sheet, download — is that same string handed to a different browser API.
-import { addDays, atTime, monthOf, parseDay, toDayKey } from "./dates.js";
+import { addDays, atTime, daysBetween, monthOf, parseDay, toDayKey } from "./dates.js";
 import {
   dayKcal,
   dayProtein,
   displayBand,
   estimate,
+  filterTimeline,
   fitHyperFor,
-  tissueAt,
   WEEK_DAYS,
   weekSummary,
-  type Estimate,
+  type Timeline,
 } from "./estimate.js";
 import type { JointHyper } from "./joint3.js";
 import {
@@ -39,7 +39,7 @@ import {
   type IndexPoint,
   type LiftPoint,
 } from "./lifts.js";
-import type { Config, Day, DayKey } from "./types.js";
+import { DAYS_PER_WEEK, isCountedDay, type Config, type Day, type DayKey } from "./types.js";
 
 /**
  * How much of each thing goes in. Constants rather than config: these are the
@@ -115,9 +115,6 @@ function block(heading: string, header: string, rows: string[]): string {
 const mean = (ns: number[]): number | null =>
   ns.length ? ns.reduce((a, b) => a + b, 0) / ns.length : null;
 
-/** Fully logged, by exactly the rule the estimator counts by. */
-const isCounted = (d: Day): boolean => d.logging === "complete" && d.items.length > 0;
-
 const setsIn = (d: Day): number =>
   (d.sessions ?? []).reduce((k, s) => k + s.exercises.reduce((m, e) => m + e.sets.length, 0), 0);
 
@@ -134,27 +131,6 @@ function span(days: Map<DayKey, Day>, from: DayKey, to: DayKey): [DayKey, Day][]
   return [...days.entries()]
     .filter(([k]) => k >= from && k <= to)
     .sort(([a], [b]) => a.localeCompare(b));
-}
-
-/**
- * The estimate as it would have read on the evening of `upto`, from data up to
- * and including that day and nothing after it. Both halves matter: the map is
- * truncated so the smoothed weight cannot see the future, and `today` is handed
- * the day *after*, because `estimate` excludes its own today as still in
- * progress and here the day in question is finished.
- *
- * This is what makes the TDEE column a trajectory rather than today's number
- * stamped on every row — a distinction the reader cannot make for itself, so
- * getting it wrong would quietly invent an adaptation story.
- */
-function estimateAt(
-  cfg: Config,
-  days: Map<DayKey, Day>,
-  upto: DayKey,
-  hyper: JointHyper,
-): Estimate | null {
-  const sub = new Map([...days.entries()].filter(([k]) => k <= upto));
-  return estimate(cfg, sub, addDays(upto, 1), hyper);
 }
 
 /** Monday of the week `day` falls in. */
@@ -188,7 +164,7 @@ function rollup(
   days: Map<DayKey, Day>,
   p: Period,
   today: DayKey,
-  hyper: JointHyper,
+  tl: Timeline | null,
   index: IndexPoint[],
 ): Rollup {
   const half = cfg.goal.kcalWindow / 2;
@@ -203,7 +179,7 @@ function rollup(
   for (const [, d] of inRange) {
     sessions += (d.sessions ?? []).length;
     sets += setsIn(d);
-    if (!isCounted(d)) continue;
+    if (!isCountedDay(d)) continue;
     const kcal = dayKcal(d);
     kcals.push(kcal);
     proteins.push(dayProtein(d));
@@ -211,23 +187,33 @@ function rollup(
   }
 
   const end = p.to <= today ? p.to : today;
-  const est = estimateAt(cfg, days, end, hyper);
+  const endIdx = tl ? Math.min(daysBetween(tl.start, end), tl.states.length - 1) : -1;
+  const sIdx = tl && endIdx >= 0 ? tl.lastSample[endIdx]! : -1;
+  const count = tl && endIdx >= 0 ? tl.sampleCount[endIdx]! : 0;
 
-  // Smoothed weight, not the raw scale reading: the endpoints of a period are
-  // otherwise two arbitrary weigh-ins and their difference is mostly water.
-  // From the row's own estimate, so the endpoints see nothing after the row.
-  const inDays = new Set(inRange.map(([k]) => k));
-  const weights = (est?.trendLine ?? []).filter((s) => inDays.has(s.day)).map((s) => s.kg);
+  // Smoothed weight at the first and last weigh-in in the period, read straight
+  // from the causal timeline so endpoints are never raw scale noise.
+  let weightStart: number | null = null;
+  let weightEnd: number | null = null;
+  if (tl && endIdx >= 0) {
+    const startIdx = Math.max(0, daysBetween(tl.start, p.from));
+    for (let i = startIdx; i <= endIdx; i++) {
+      if (!tl.weighed[i]) continue;
+      const kg = tl.states[i]!.tissue;
+      weightStart ??= kg;
+      weightEnd = kg;
+    }
+  }
 
   return {
     complete: kcals.length,
     kcal: mean(kcals),
     protein: mean(proteins),
     inBand,
-    weightStart: weights[0] ?? null,
-    weightEnd: weights[weights.length - 1] ?? null,
-    kgPerWeek: est?.kgPerWeek ?? null,
-    tdee: est?.tdee ?? null,
+    weightStart,
+    weightEnd,
+    kgPerWeek: count >= 2 && sIdx !== -1 ? tl!.states[sIdx]!.slope * DAYS_PER_WEEK : null,
+    tdee: sIdx !== -1 ? tl!.states[sIdx]!.tdee : null,
     sessions,
     sets,
     si: [...index].reverse().find((q) => q.day <= end)?.x ?? null,
@@ -363,7 +349,7 @@ function weekly(
   cfg: Config,
   days: Map<DayKey, Day>,
   today: DayKey,
-  hyper: JointHyper,
+  tl: Timeline | null,
   index: IndexPoint[],
 ): string {
   const rows: string[] = [];
@@ -371,7 +357,7 @@ function weekly(
 
   for (let from = first; from <= today; from = addDays(from, 7)) {
     const p: Period = { from, to: addDays(from, 6) };
-    const r = rollup(cfg, days, p, today, hyper, index);
+    const r = rollup(cfg, days, p, today, tl, index);
     rows.push(
       row(
         from,
@@ -400,7 +386,7 @@ function monthly(
   cfg: Config,
   days: Map<DayKey, Day>,
   today: DayKey,
-  hyper: JointHyper,
+  tl: Timeline | null,
   index: IndexPoint[],
 ): string {
   const rows: string[] = [];
@@ -415,7 +401,7 @@ function monthly(
     const from = toDayKey(start);
     const to = toDayKey(new Date(start.getFullYear(), start.getMonth() + 1, 0));
     if (to < first) continue;
-    const r = rollup(cfg, days, { from, to }, today, hyper, index);
+    const r = rollup(cfg, days, { from, to }, today, tl, index);
     rows.push(
       row(
         monthOf(from),
@@ -439,22 +425,24 @@ function monthly(
   );
 }
 
-function daily(cfg: Config, days: Map<DayKey, Day>, today: DayKey, hyper: JointHyper): string {
+function daily(days: Map<DayKey, Day>, today: DayKey, tl: Timeline | null): string {
   const from = addDays(today, -(WINDOW.dailyDays - 1));
-  const rows = span(days, from, today).map(([k, d]) =>
-    row(
+  const rows = span(days, from, today).map(([k, d]) => {
+    const i = tl ? daysBetween(tl.start, k) : -1;
+    const tissue = tl && i >= 0 && i < tl.states.length ? (tl.states[i]?.tissue ?? null) : null;
+    return row(
       k,
       parseDay(k).toLocaleDateString("en-US", { weekday: "short" }),
       n(d.weight_kg, 1),
-      n(tissueAt(cfg, days, k, hyper), 1),
+      n(tissue, 1),
       d.items.length ? n(dayKcal(d)) : "",
       d.items.length ? n(dayProtein(d)) : "",
       n(d.goal_kcal),
-      isCounted(d) ? "yes" : "no",
+      isCountedDay(d) ? "yes" : "no",
       (d.sessions ?? []).length,
       setsIn(d),
-    ),
-  );
+    );
+  });
 
   return block(
     `Daily (${WINDOW.dailyDays} days)`,
@@ -565,10 +553,10 @@ export interface ContextOptions {
 export function buildContext(cfg: Config, days: Map<DayKey, Day>, o: ContextOptions): string {
   const { today, generatedAt } = o;
 
-  // Fit once and threaded through: every row filters with it (levels stay
-  // causal; smoothness is global, so old rows may move when later days
-  // arrive), plus the strength index over every training day.
+  // Fit once and filter once over the full history: every row reads causally
+  // from this single pass rather than re-running the filter per day or week.
   const hyper = fitHyperFor(cfg, days, today);
+  const tl = filterTimeline(cfg, days, today, addDays(today, 1), hyper);
   const list = sessionsOf(days);
   const points = e1rmPoints(list);
   const index = strengthIndex(points, cfg.strength.rampHalfLife);
@@ -576,11 +564,11 @@ export function buildContext(cfg: Config, days: Map<DayKey, Day>, o: ContextOpti
   return [
     preamble(cfg, today, generatedAt),
     now(cfg, days, today, hyper),
-    weekly(cfg, days, today, hyper, index),
-    daily(cfg, days, today, hyper),
+    weekly(cfg, days, today, tl, index),
+    daily(days, today, tl),
     food(days, today),
     sessions(list, today),
     exercises(points),
-    monthly(cfg, days, today, hyper, index),
+    monthly(cfg, days, today, tl, index),
   ].join("\n");
 }
