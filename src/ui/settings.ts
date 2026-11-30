@@ -86,10 +86,6 @@ export function fillSettingsForms(): void {
     if (typeof value === "boolean") $<HTMLInputElement>(id).checked = value;
     else $<HTMLInputElement>(id).value = String(value);
   }
-
-  $("notify-note").textContent =
-    "Best effort: the device has to allow notifications, and one can arrive late" +
-    " or, if gainz is closed and the browser will not wake it, not at all.";
 }
 
 /**

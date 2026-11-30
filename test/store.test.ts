@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
 
 import { defaultConfig } from "../src/core/config.js";
-import { historyFor } from "../src/services/derived.js";
+import { historyFor, trendFor } from "../src/services/derived.js";
 import { getFile, HttpError, isAuthError } from "../src/services/github.js";
 import { saveSettings } from "../src/services/settings.js";
 import {
@@ -14,7 +14,6 @@ import {
   mergeDay,
   onChange,
   pendingWrites,
-  readDay,
   readMonth,
   revision,
   saveConfig,
@@ -317,7 +316,7 @@ describe("store sync races", () => {
     // Simulate a refocus invalidation while the outbox still has unsynced edits.
     invalidateMonths("2026-10");
     gets = 0;
-    const day = await readDay("2026-10-05", "server");
+    const day = (await readMonth("2026-10", "server")).days["2026-10-05"]!;
 
     assert.equal(gets, 0);
     assert.equal(day.weight_kg, 81.2);
@@ -336,7 +335,7 @@ describe("store sync races", () => {
       updateDay("2026-11-01", (d) => d.items.push(b)),
     ]);
 
-    const day = await readDay("2026-11-01", "cache");
+    const day = cachedDay("2026-11-01");
     assert.deepEqual(
       day.items.map((x) => x.id),
       ["a", "b"],
@@ -599,11 +598,12 @@ describe("store sync races", () => {
     assert.equal(calls, 1);
   });
 
-  it("memoizes historyFor by (revision, viewDay) and recomputes automatically on writes", async () => {
+  it("memoizes historyFor and trendFor by (revision, viewDay, today) and recomputes automatically on writes", async () => {
     globalThis.fetch = (async () => new Response("not found", { status: 404 })) as typeof fetch;
 
     // No config yet -> null.
     assert.equal(historyFor("2026-12-10"), null);
+    assert.equal(trendFor("2026-12-10", "2026-12-10"), null);
 
     const cfg = defaultConfig();
     saveConfig(cfg);
@@ -612,6 +612,8 @@ describe("store sync races", () => {
     });
     await updateDay("2026-12-10", (d) => {
       d.weight_kg = 79.8;
+      d.items = [item("f1", "2026-12-10T12:00:00.000Z", 2400)];
+      d.logging = "complete";
     });
 
     const first = historyFor("2026-12-10");
@@ -620,19 +622,39 @@ describe("store sync races", () => {
     assert.strictEqual(first, second);
     assert.equal(first.est?.samples.length, 2);
 
+    const trend1 = trendFor("2026-12-10", "2026-12-10");
+    const trend2 = trendFor("2026-12-10", "2026-12-10");
+    assert.ok(trend1);
+    assert.strictEqual(trend1, trend2);
+    assert.strictEqual(trend1.est, first.est);
+    assert.equal(trend1.week.logged, 1);
+    assert.equal(trend1.week.weighed, 2);
+    assert.equal(trend1.calories[trend1.calories.length - 1]?.kcal, 2400);
+
     // Switching viewDay recomputes without needing a revision bump.
     const earlier = historyFor("2026-12-09");
     assert.ok(earlier);
     assert.notStrictEqual(earlier, first);
     assert.equal(earlier.est?.samples.length, 1);
 
-    // Writing a new workout or weight bumps revision and invalidates the memo automatically.
+    // Writing a new workout or weight bumps revision and invalidates both memos automatically.
     const beforeWrite = historyFor("2026-12-10")!;
+    const trendBeforeWrite = trendFor("2026-12-10", "2026-12-10")!;
     await updateDay("2026-12-10", (d) => {
       d.sessions = [session("s1", "2026-12-10T10:00:00.000Z")];
     });
     const afterWrite = historyFor("2026-12-10")!;
+    const trendAfterWrite = trendFor("2026-12-10", "2026-12-10")!;
     assert.notStrictEqual(afterWrite, beforeWrite);
+    assert.notStrictEqual(trendAfterWrite, trendBeforeWrite);
     assert.equal(afterWrite.past.get("2026-12-10")?.sessions?.length, 1);
+    assert.equal(trendAfterWrite.sessions.length, 1);
+    assert.equal(trendAfterWrite.week.sessions, 1);
+
+    // Changing config also bumps revision and invalidates trendFor automatically.
+    saveConfig({ ...cfg, strength: { ...cfg.strength, windowDays: 28 } });
+    const trendAfterConfig = trendFor("2026-12-10", "2026-12-10")!;
+    assert.notStrictEqual(trendAfterConfig, trendAfterWrite);
+    assert.equal(trendAfterConfig.cfg.strength.windowDays, 28);
   });
 });

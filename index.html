@@ -115,7 +115,7 @@
 
       <!-- Disabled on future days: a day that has not happened cannot be
            fully logged, and a tick there would feed planned intake into the
-           TDEE fit as eaten fact. See render() in main.ts. -->
+           TDEE fit as eaten fact. See renderToday() in today.ts. -->
       <label class="check" id="logging-row">
         <input id="f-logging" type="checkbox">
         <span>Everything logged — count this day</span>
@@ -221,8 +221,8 @@
     <p id="config-banner" class="msg" hidden></p>
 
     <!-- Every section starts folded: on most visits none of this is what was
-         come for. The one-line explanations live here in data-tip, and main.ts
-         turns each into the ⓘ next to the label. -->
+         come for. The one-line explanations live here in data-tip, and
+         settings.ts turns each into the ⓘ next to the label. -->
     <form id="settings-form">
       <details>
         <summary><h2>Goal</h2></summary>
@@ -278,7 +278,7 @@
           <span>Remind me to tick the day off</span>
         </label>
         <label data-tip="When to nudge about the food log, on this device's clock.">At <input id="n-food-at" type="time" required></label>
-        <p id="notify-note" class="note"></p>
+        <p id="notify-note" class="note">Best effort: the device has to allow notifications, and one can arrive late or, if gainz is closed and the browser will not wake it, not at all.</p>
       </details>
 
       <details>

@@ -243,6 +243,11 @@ export interface Notifications {
 
 export type Provider = "anthropic" | "openai";
 
+/** Confirmed fully logged and non-empty — the single rule for whether a day's
+ *  intake counts toward TDEE, bias, averages, or exports. */
+export const isCountedDay = (d: Day | undefined): boolean =>
+  d?.logging === "complete" && d.items.length > 0;
+
 export function emptyDay(): Day {
   return { items: [] };
 }

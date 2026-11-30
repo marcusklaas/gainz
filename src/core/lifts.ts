@@ -18,6 +18,8 @@ export interface DatedSession {
   session: Session;
 }
 
+export const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? "" : "s"}`;
+
 /**
  * What makes two spellings the same movement. "Bench", "bench press" and
  * "Bench  Press" have to land on one series or the history is three exercises
@@ -288,7 +290,6 @@ export function formatDuration(duration_s: number | undefined): string | null {
  *  saved before tracking reads exactly as before. */
 export function summarise(s: Session): string {
   const sets = s.exercises.reduce((n, e) => n + e.sets.length, 0);
-  const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
   const base = `${plural(s.exercises.length, "exercise")} · ${plural(sets, "set")}`;
   const dur = formatDuration(s.duration_s);
   return dur ? `${base} · ${dur}` : base;
@@ -543,6 +544,8 @@ export const fitTotal = (f: Fit, sigmas = 0): number =>
   Math.exp((f.perDay + sigmas * f.stdErrPerDay) * f.windowDays) - 1;
 
 export interface Strength {
+  /** Top-set log e1RM points across the filtered sessions. */
+  points: LiftPoint[];
   /** The chained level, one point per training day, oldest first. */
   index: IndexPoint[];
   /** The verdict over the last `windowDays`. Null until there is enough. */
@@ -575,5 +578,5 @@ export function strengthOf(
   // the one it names.
   const recent = points.filter((p) => p.day >= from && p.day <= today);
 
-  return { index: strengthIndex(points, rampHalfLife), fit: panelFit(recent, windowDays) };
+  return { points, index: strengthIndex(points, rampHalfLife), fit: panelFit(recent, windowDays) };
 }

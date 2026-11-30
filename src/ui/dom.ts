@@ -1,6 +1,8 @@
 // Shared DOM lookup, inline status messages, and tiny display helpers used by
 // every screen module.
 
+export { plural } from "../core/lifts.js";
+
 /** "lift" is the session editor. It has no nav button — it is reached by
  *  starting or opening a session, and leaves by going back to the list. */
 export type Screen = "today" | "lifts" | "lift" | "trend" | "settings";
@@ -8,8 +10,6 @@ export type Screen = "today" | "lifts" | "lift" | "trend" | "settings";
 export const DASH = "—";
 
 export const round = (n: number): string => String(Math.round(n));
-
-export const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 export function $<T extends HTMLElement = HTMLElement>(id: string): T {
   const e = document.getElementById(id);

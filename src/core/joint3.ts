@@ -22,8 +22,8 @@
 // the intake era only (days at/after the first fully-logged intake — nothing
 // before that can say anything about TDEE), by a small Nelder-Mead with
 // fixed starts, so the fit is deterministic: same data, same numbers.
-import { addDays, daysBetween } from "./dates.js";
-import { KCAL_PER_KG_FAT, type Day, type DayKey } from "./types.js";
+import { daysBetween } from "./dates.js";
+import { isCountedDay, KCAL_PER_KG_FAT, type Day, type DayKey } from "./types.js";
 
 /** Fitted hyperparameters. Variances in (kg, kcal/day) units. */
 export interface JointHyper {
@@ -109,7 +109,7 @@ export function inputsFor(
     const i = daysBetween(start, day);
     if (d.weight_kg) weight[i] = d.weight_kg;
     if (day >= today) continue;
-    if (d.logging === "complete" && d.items.length) {
+    if (isCountedDay(d)) {
       counted[i] = d.items.reduce((a, it) => a + it.kcal, 0);
       // Stored sd wins, else the manual percent rule — one rule for every item
       // without a stored sd, manual or otherwise. Item errors are taken as

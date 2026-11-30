@@ -51,9 +51,9 @@ const ETAG = "gainz.etag.";
 /** path -> changed day keys, or null meaning "replace the whole file". */
 type Outbox = Record<string, DayKey[] | null>;
 
-export const CONFIG_PATH = "config.json";
+const CONFIG_PATH = "config.json";
 
-export function monthPath(m: MonthKey): string {
+function monthPath(m: MonthKey): string {
   return `data/${m.slice(0, 4)}/${m}.json`;
 }
 
@@ -240,11 +240,6 @@ export async function readMonth(m: MonthKey, src: Source = "server"): Promise<Mo
     }
   }
   return cachedMonth(m) ?? emptyMonth();
-}
-
-export async function readDay(day: DayKey, src: Source = "server"): Promise<Day> {
-  const month = await readMonth(monthOf(day), src);
-  return month.days[day] ?? emptyDay();
 }
 
 /** Synchronous cache read for screen rendering. Never touches the network. */

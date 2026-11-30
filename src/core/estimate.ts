@@ -4,6 +4,7 @@
 import { addDays, daysBetween } from "./dates.js";
 import {
   DAYS_PER_WEEK,
+  isCountedDay,
   MIFFLIN,
   type Config,
   type Day,
@@ -17,6 +18,7 @@ import {
   scaleVarKg2,
   type JointHyper,
   type JointInputs,
+  type JointState,
 } from "./joint3.js";
 
 export interface Sample {
@@ -144,6 +146,9 @@ export interface Estimate {
    *  distinguishable, which is the one thing every caller branches on. */
   kgPerWeek: number | null;
   tdee: number;
+  /** Fitted hyperparameters used for this estimate, carried so downstream views
+   *  (like calorieSeries) reuse the fit rather than running Nelder-Mead again. */
+  hyper: JointHyper;
   /** BMR behind the displayed target: what floors the bias correction. */
   bmr: number;
   countedDays: number;
@@ -164,8 +169,7 @@ export interface Estimate {
  * and is skipped rather than counted low. See the note on Day.logging.
  */
 function countedKcal(day: Day | undefined): number | null {
-  if (day?.logging !== "complete" || !day.items.length) return null;
-  return dayKcal(day);
+  return isCountedDay(day) ? dayKcal(day!) : null;
 }
 
 // ------------------------------------------------------------ week summary
@@ -285,11 +289,10 @@ function priorE0(cfg: Config, inputs: JointInputs, today: DayKey): number {
 
 /**
  * Hyperparameters fitted on the data given — the "fit on app start" step,
- * hoisted out so loops over truncated histories (calorieSeries, the export)
- * fit once on the enclosing dataset and pass the result down instead of
- * refitting per row. The fit itself only sets three global smoothness
- * scalars; every level below stays causal, the same split the analysis
- * notebooks use (fit once, filter causally).
+ * hoisted out so loops and derived views fit once on the enclosing dataset and
+ * pass the result down instead of refitting. The fit itself only sets three
+ * global smoothness scalars; every level below stays causal, the same split the
+ * analysis notebooks use (fit once, filter causally).
  */
 export function fitHyperFor(cfg: Config, days: Map<DayKey, Day>, today: DayKey): JointHyper {
   const keys = [...days.keys()].sort();
@@ -302,39 +305,52 @@ export function fitHyperFor(cfg: Config, days: Map<DayKey, Day>, today: DayKey):
     .hyper;
 }
 
-// Re-exported for callers that fit once and thread the result through.
-export { DEFAULT_HYPER as defaultJointHyper } from "./joint3.js";
-
 /**
- * Fit-once discipline: hyperparameters are fitted on the enclosing dataset
- * and every row below filters with them. That means an old row can move when
- * later days arrive (smoothness is global), while every level stays causally
- * filtered — history rewrites, by decision, not by accident.
+ * One causal `filterJoint` pass over `[start, end]`, indexed by calendar day.
+ * Because `filterJoint` is a strictly forward filter (never a smoother), one
+ * O(n) pass yields every historical day's filtered tissue, slope, and latest
+ * weigh-in TDEE without cloning maps or re-running the filter per row.
  */
+export interface Timeline {
+  start: DayKey;
+  states: (JointState | null)[];
+  /** Index in `states` of the latest weigh-in on or before day `i`, or -1. */
+  lastSample: number[];
+  /** Number of weigh-ins on or before day `i`. */
+  sampleCount: number[];
+  /** True on days `i` that carry a scale reading. */
+  weighed: boolean[];
+}
 
-/**
- * Filtered tissue weight on one day, from data up to that day only — the
- * daily column. Hyperparameters come from the pass's scope, so the row sees
- * nothing recorded after it.
- */
-export function tissueAt(
+export function filterTimeline(
   cfg: Config,
   days: Map<DayKey, Day>,
-  day: DayKey,
-  hyper?: JointHyper,
-): number | null {
-  const sub = new Map([...days.entries()].filter(([k]) => k <= day));
-  const keys = [...sub.keys()].sort();
-  if (!keys.length) return null;
-  const inputs = inputsFor(sub, keys[keys.length - 1]!, addDays(day, 1), cfg.estimator.manualFoodKcalSdPct);
+  end: DayKey,
+  today: DayKey,
+  hyper: JointHyper,
+): Timeline | null {
+  const inputs = inputsFor(days, end, today, cfg.estimator.manualFoodKcalSdPct);
   if (!inputs) return null;
-  const e0 = priorE0(cfg, inputs, addDays(day, 1));
+  const e0 = priorE0(cfg, inputs, today);
   const rObs = scaleVarKg2(cfg.estimator.scalePrecisionG);
   const uSd = cfg.estimator.unloggedDayKcalSd;
-  const h = hyper ?? fitJoint(inputs.weight, inputs.counted, inputs.countedSd, e0, rObs, uSd).hyper;
-  const { states } = filterJoint(inputs.weight, inputs.counted, inputs.countedSd, e0, h, rObs, uSd);
-  const i = daysBetween(inputs.start, day);
-  return states[i]?.tissue ?? null;
+  const { states } = filterJoint(inputs.weight, inputs.counted, inputs.countedSd, e0, hyper, rObs, uSd);
+
+  const lastSample: number[] = new Array(states.length).fill(-1);
+  const sampleCount: number[] = new Array(states.length).fill(0);
+  const weighed: boolean[] = new Array(states.length).fill(false);
+  let last = -1;
+  let count = 0;
+  for (let i = 0; i < states.length; i++) {
+    if (inputs.weight[i] !== null) {
+      last = i;
+      count++;
+      weighed[i] = true;
+    }
+    lastSample[i] = last;
+    sampleCount[i] = count;
+  }
+  return { start: inputs.start, states, lastSample, sampleCount, weighed };
 }
 
 /** Null until at least one weight exists — there is no basis for a target without it. */
@@ -402,6 +418,7 @@ export function estimate(
     trendKg,
     kgPerWeek: samples.length < 2 ? null : last.slope * DAYS_PER_WEEK,
     tdee: at(states.length - 1)!.tdee,
+    hyper: h,
     bmr,
     countedDays: counted.length,
     kcalLower: targetKcal - half,
@@ -440,14 +457,6 @@ export function displayBand(
 }
 
 // ---------------------------------------------------------- calories chart
-//
-// Intake against the TDEE trajectory: one row per day, null wherever the day
-// has nothing to say. Reuses estimate() per day over the truncated history —
-// the same shape as export's estimateAt — rather than carrying smoother state
-// forward. A single ordered pass would be O(n) instead of O(n × window), but
-// at ~42 days of window over a few hundred points the whole thing is
-// sub-millisecond, and one code path means the chart can never disagree with
-// the headline number.
 
 /** One day of the calories chart. Null is "not recorded", never zero. */
 export interface CaloriePoint {
@@ -463,23 +472,29 @@ export interface CaloriePoint {
  * a short history opens on its data rather than on empty axis. Shares its
  * window with the strength verdict, so the two pictures tell the same stretch
  * of time — clamped here by what exists, not by what was asked for.
+ *
+ * Uses one causal `filterTimeline` pass (and reuses `hyper` when provided)
+ * rather than fitting Nelder-Mead a second time or re-running the filter per day.
  */
 export function calorieSeries(
   cfg: Config,
   days: Map<DayKey, Day>,
   today: DayKey,
   windowDays: number,
+  hyper?: JointHyper,
 ): CaloriePoint[] {
   const from = addDays(today, -(Math.max(windowDays, 1) - 1));
-  // Fit once on the enclosing dataset; every row filters with it.
-  const hyper = fitHyperFor(cfg, days, addDays(today, 1));
+  const h = hyper ?? fitHyperFor(cfg, days, addDays(today, 1));
+  const tl = filterTimeline(cfg, days, today, addDays(today, 1), h);
   const out: CaloriePoint[] = [];
   for (let d = from; d <= today; d = addDays(d, 1)) {
-    const sub = new Map([...days.entries()].filter(([k]) => k <= d));
-    // Tomorrow's frame over today's data: the day in question counts as
-    // finished, exactly as estimateAt does for the export.
-    const est = estimate(cfg, sub, addDays(d, 1), hyper);
-    out.push({ day: d, kcal: countedKcal(days.get(d)), tdee: est?.tdee ?? null });
+    let tdee: number | null = null;
+    if (tl) {
+      const i = Math.min(daysBetween(tl.start, d), tl.states.length - 1);
+      const sIdx = i >= 0 ? tl.lastSample[i]! : -1;
+      if (sIdx !== -1) tdee = tl.states[sIdx]!.tdee;
+    }
+    out.push({ day: d, kcal: countedKcal(days.get(d)), tdee });
   }
   // Leading nothing — before the first weigh-in there is no TDEE, and before
   // the first log there is no intake either.
