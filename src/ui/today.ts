@@ -9,8 +9,9 @@
 import { addDays, humanDay, nowStamp, todayKey } from "../core/dates.js";
 import { dayKcal, dayProtein, displayBand, type Estimate } from "../core/estimate.js";
 import { historyFor } from "../services/derived.js";
-import { estimateFood } from "../services/llm.js";
+import { estimateFood, type FoodImage } from "../services/llm.js";
 import { updatePlan } from "../services/notify.js";
+import { preparePhoto, toDataUrl } from "../services/photo.js";
 import { loadSettings } from "../services/settings.js";
 import { cachedConfig, cachedDay, revision, updateDay } from "../services/store.js";
 import { $, DASH, msg, num, round } from "./dom.js";
@@ -283,8 +284,121 @@ let estimatedBy: string | null = null;
 /** The model's sd on those numbers. Voided together with the tag: typing over
  *  the numbers breaks the correspondence the sd was judged against. */
 let estimatedSd: number | null = null;
+/** Ephemeral photo attached to the entry currently being drafted. Held in
+ *  memory only — never synced to the data repo — so the user can tweak the
+ *  description and re-estimate with photo + text, then dropped on Add or clear. */
+let attachedPhoto: FoodImage | null = null;
+/** True while #f-desc still holds the untouched description the model wrote
+ *  from the current photo, so retaking a photo replaces it cleanly while
+ *  preserving any text the user typed themselves. */
+let descFromModel = false;
+/** Monotonic generation + abort handle so a newer snap, photo removal, or form
+ *  submit never lets an older in-flight estimate overwrite current fields. */
+let estimateSeq = 0;
+let estimateAbort: AbortController | null = null;
 
 const desc = () => $<HTMLTextAreaElement>("f-desc").value.trim();
+
+function cancelEstimate(): void {
+  estimateSeq++;
+  estimateAbort?.abort();
+  estimateAbort = null;
+  $<HTMLButtonElement>("f-estimate").disabled = false;
+}
+
+function setPhoto(img: FoodImage | null): void {
+  attachedPhoto = img;
+  const preview = $("photo-preview");
+  const thumb = $<HTMLImageElement>("photo-thumb");
+  const cam = $<HTMLButtonElement>("f-camera");
+  const label = $("f-camera-label");
+  if (img) {
+    thumb.src = toDataUrl(img);
+    preview.hidden = false;
+    cam.classList.add("has-photo");
+    cam.setAttribute("aria-label", "Retake photo");
+    label.textContent = "Retake";
+  } else {
+    preview.hidden = true;
+    thumb.removeAttribute("src");
+    cam.classList.remove("has-photo");
+    cam.setAttribute("aria-label", "Take photo");
+    label.textContent = "Photo";
+  }
+}
+
+async function runEstimate(describe: boolean): Promise<void> {
+  const text = desc();
+  const image = attachedPhoto ?? undefined;
+  if (!text && !image) return msg("food-msg", "Describe the food or take a photo first.", "err");
+
+  const cfg = cachedConfig();
+  if (!cfg) return msg("food-msg", "Save your config first.", "err");
+
+  const s = loadSettings();
+  const provider = cfg.llm.provider;
+  const key = provider === "openai" ? s?.openaiKey : s?.anthropicKey;
+  if (!key) return msg("food-msg", `No ${provider} API key yet — add one in Settings.`, "err");
+
+  cancelEstimate();
+  const seq = ++estimateSeq;
+  const ac = new AbortController();
+  estimateAbort = ac;
+
+  const button = $<HTMLButtonElement>("f-estimate");
+  button.disabled = true;
+  msg("food-msg", image ? "Estimating from photo…" : "Estimating…");
+  try {
+    const est = await estimateFood(
+      {
+        text: describe ? undefined : text,
+        image,
+        describe,
+      },
+      { provider, model: cfg.llm.model, key },
+      ac.signal,
+    );
+    if (seq !== estimateSeq) return;
+    if (describe && est.description && (!desc() || descFromModel)) {
+      $<HTMLTextAreaElement>("f-desc").value = est.description;
+      descFromModel = true;
+    }
+    $<HTMLInputElement>("f-kcal").value = String(est.kcal);
+    $<HTMLInputElement>("f-protein").value = String(est.protein_g);
+    estimatedBy = cfg.llm.model;
+    estimatedSd = est.kcal_sd ?? null;
+    msg(
+      "food-msg",
+      image
+        ? "Estimated from photo — edit description to re-estimate, or Add."
+        : "Estimated — edit either number, then Add.",
+      "ok",
+    );
+  } catch (err) {
+    if (seq !== estimateSeq || (err as Error).name === "AbortError") return;
+    msg("food-msg", (err as Error).message, "err");
+  } finally {
+    if (seq === estimateSeq) {
+      button.disabled = false;
+      estimateAbort = null;
+    }
+  }
+}
+
+async function handlePhotoFile(file: Blob): Promise<void> {
+  cancelEstimate();
+  const seq = ++estimateSeq;
+  msg("food-msg", "Preparing photo…");
+  try {
+    const img = await preparePhoto(file);
+    if (seq !== estimateSeq) return;
+    setPhoto(img);
+    await runEstimate(!desc() || descFromModel);
+  } catch (err) {
+    if (seq !== estimateSeq) return;
+    msg("food-msg", (err as Error).message, "err");
+  }
+}
 
 export function initToday(d: TodayDeps): void {
   deps = d;
@@ -317,6 +431,28 @@ export function initToday(d: TodayDeps): void {
     });
   });
 
+  $("f-desc").addEventListener("input", () => {
+    descFromModel = false;
+  });
+
+  // Desktop convenience: pasting a food photo or screenshot directly into the
+  // description box attaches it through the same pipeline as the camera button.
+  $("f-desc").addEventListener("paste", (e) => {
+    if ($<HTMLFieldSetElement>("day-edit").disabled) return;
+    const items = (e as ClipboardEvent).clipboardData?.items;
+    if (!items) return;
+    for (const item of items) {
+      if (item.type.startsWith("image/")) {
+        const file = item.getAsFile();
+        if (file) {
+          e.preventDefault();
+          void handlePhotoFile(file);
+          return;
+        }
+      }
+    }
+  });
+
   for (const id of ["f-kcal", "f-protein"]) {
     // Typing over an estimate makes it the user's number, not the model's.
     $(id).addEventListener("input", () => {
@@ -325,33 +461,28 @@ export function initToday(d: TodayDeps): void {
     });
   }
 
-  $("f-estimate").addEventListener("click", async () => {
-    const text = desc();
-    if (!text) return msg("food-msg", "Describe the food first.", "err");
+  $("f-camera").addEventListener("click", () => {
+    $<HTMLInputElement>("f-photo").click();
+  });
 
-    const cfg = cachedConfig();
-    if (!cfg) return msg("food-msg", "Save your config first.", "err");
+  $("f-photo").addEventListener("change", () => {
+    const input = $<HTMLInputElement>("f-photo");
+    const file = input.files?.[0];
+    // Reset immediately so taking another photo or picking the same file again
+    // still fires change.
+    input.value = "";
+    if (file) void handlePhotoFile(file);
+  });
 
-    const s = loadSettings();
-    const provider = cfg.llm.provider;
-    const key = provider === "openai" ? s?.openaiKey : s?.anthropicKey;
-    if (!key) return msg("food-msg", `No ${provider} API key yet — add one in Settings.`, "err");
+  $("f-photo-clear").addEventListener("click", () => {
+    cancelEstimate();
+    setPhoto(null);
+    descFromModel = false;
+    msg("food-msg", "");
+  });
 
-    const button = $<HTMLButtonElement>("f-estimate");
-    button.disabled = true;
-    msg("food-msg", "Estimating…");
-    try {
-      const est = await estimateFood(text, { provider, model: cfg.llm.model, key });
-      $<HTMLInputElement>("f-kcal").value = String(est.kcal);
-      $<HTMLInputElement>("f-protein").value = String(est.protein_g);
-      estimatedBy = cfg.llm.model;
-      estimatedSd = est.kcal_sd ?? null;
-      msg("food-msg", "Estimated — edit either number, then Add.", "ok");
-    } catch (err) {
-      msg("food-msg", (err as Error).message, "err");
-    } finally {
-      button.disabled = false;
-    }
+  $("f-estimate").addEventListener("click", () => {
+    void runEstimate(!desc() && attachedPhoto !== null);
   });
 
   $("food-form").addEventListener("submit", async (e) => {
@@ -372,7 +503,10 @@ export function initToday(d: TodayDeps): void {
       ...(estimatedBy ? { model: estimatedBy } : {}),
       ...(estimatedBy && estimatedSd !== null ? { kcal_sd: estimatedSd } : {}),
     };
+    cancelEstimate();
     ($("food-form") as HTMLFormElement).reset();
+    setPhoto(null);
+    descFromModel = false;
     estimatedBy = null;
     estimatedSd = null;
     msg("food-msg", "");
