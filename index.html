@@ -94,19 +94,40 @@
       </form>
 
       <form id="food-form">
+        <!-- Native rear camera on phones; standard image chooser on desktop. -->
+        <input id="f-photo" type="file" accept="image/*" capture="environment" hidden>
+        <div id="photo-preview" hidden>
+          <img id="photo-thumb" alt="Attached meal photo">
+          <div class="photo-meta">
+            <span class="photo-label">Photo attached</span>
+            <span class="photo-note">Used with Estimate — not saved</span>
+          </div>
+          <button id="f-photo-clear" type="button" title="Remove photo" aria-label="Remove photo">&times;</button>
+        </div>
         <textarea id="f-desc" rows="3" required
           placeholder="thick toast with oyster mushroom, salad and a bit of sauce"></textarea>
         <div id="food-row">
-          <span class="field">
-            <input id="f-kcal" type="number" min="0" required aria-label="Calories">
-            <span class="unit">kcal</span>
-          </span>
-          <span class="field">
-            <input id="f-protein" type="number" min="0" step="0.1" required aria-label="Protein in grams">
-            <span class="unit">g protein</span>
-          </span>
-          <button id="f-estimate" type="button">Estimate</button>
-          <button id="f-add">Add</button>
+          <div class="food-fields">
+            <span class="field">
+              <input id="f-kcal" type="number" min="0" required aria-label="Calories">
+              <span class="unit">kcal</span>
+            </span>
+            <span class="field">
+              <input id="f-protein" type="number" min="0" step="0.1" required aria-label="Protein in grams">
+              <span class="unit">g protein</span>
+            </span>
+          </div>
+          <div class="food-actions">
+            <button id="f-camera" type="button" aria-label="Take photo">
+              <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+                <path d="M2 5.25A1.25 1.25 0 0 1 3.25 4h1.6l.9-1.4A1 1 0 0 1 6.6 2.15h2.8a1 1 0 0 1 .85.45l.9 1.4h1.6A1.25 1.25 0 0 1 14 5.25v6.5A1.25 1.25 0 0 1 12.75 13h-9.5A1.25 1.25 0 0 1 2 11.75Z"></path>
+                <circle cx="8" cy="8.35" r="2.45"></circle>
+              </svg>
+              <span id="f-camera-label">Photo</span>
+            </button>
+            <button id="f-estimate" type="button">Estimate</button>
+            <button id="f-add">Add</button>
+          </div>
         </div>
       </form>
       <p id="food-msg" class="msg"></p>
